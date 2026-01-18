@@ -60,6 +60,81 @@ main(int argc, char *argv[])
 void
 memdump(char *fmt, char *data)
 {
-  // Your code here.
+  /*
+   * i am supplied with fmt and data. fmt is a pointer  to the format string, and
+   * data is  pointer to the data i should print out according to format. so i read format
+   * char by char. i take it, then match with a format, then print to the screen and advance
+   * data by that many bytes.
+   * */
+    
+    while (*fmt != '\0' && *data != '\0') {
+        char c = *fmt++; // dereference fmt, then increment to next
+        
+        switch (c) {
+            case 'i': {
+                // print 4 bytes as a 32 bit integer
+                // first cast as a uint_32t type
+                uint32 x = *(uint32 *)data;
+                printf("%u\n", x);
+                data += sizeof(uint32);
+                break;
+            }
+
+            case 'p': {
+                // 8 bytes as 64 bit integer, hex
+                uint64 x = *(uint64 *)data;
+                printf("%x\n", (uint32)x);
+                data += sizeof(uint64);
+                break;
+            }
+
+            case 'h': {
+                // 16 bits
+                uint16 x = *(uint16 *)data;
+                printf("%d\n", (int)x);
+                data += sizeof(uint16);
+                break;
+            }
+
+            case 'c': {
+                // 1 byte ascii
+                printf("%c\n", *data);
+                data += 1;
+                break;
+            }
+
+            case 's': {
+                // take the 64 bit pointer to the string
+                char *p = *(char **)data; 
+                // print the string
+                printf("%s\n", p);
+                data += sizeof(char *);
+                break;
+            }
+
+            case 'S': {
+                // print the rest of the data as a string
+                printf("%s\n", data);
+                // just set to null
+                break;
+            }
+
+            default: {
+                fprintf(2, "memdump: invalid format\n");
+                exit(1);
+            }
+        }    
+
+    }
 
 }
+
+
+
+
+
+
+
+
+
+
