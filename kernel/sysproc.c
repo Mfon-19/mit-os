@@ -105,3 +105,32 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_interpose(void) {
+    // retrieve args from user space
+    // this syscall accepts an int and a char pointer. the int is the first arg, the pointer is the second
+    int n, len; // n is the mask argument
+    char path[MAXPATH];
+
+    argint(0, &n);
+    
+    if ((len = argstr(1, path, MAXPATH)) < 0)
+        return 1; // failed to read second arg for whatever reason
+   
+
+    struct proc *p = myproc();
+    // copy exactly len + 1 bytes into npath since len from argstr doesn't include null
+    memmove(p->allowed_path, path, len);
+    p->allowed_path[len] = 0;
+
+    // now i have the mask, i should set it in the proc struct of this process
+    p->mask = n;
+    return 0;
+}
+
+
+
+
+
+

@@ -276,6 +276,10 @@ kfork(void)
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
+  // copy mask (disallowed syscalls) from parent to child
+  np->mask = p->mask;
+  memmove(np->allowed_path, p->allowed_path, strlen(p->allowed_path));
+
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
