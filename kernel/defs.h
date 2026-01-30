@@ -66,6 +66,8 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+void*           superalloc(void);
+void            superfree(void *);
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -187,9 +189,18 @@ int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
 #if defined(LAB_PGTBL) || defined(SOL_MMAP)
 void            vmprint(pagetable_t);
+int             mappagessuper(pagetable_t, uint64, uint64, uint64, int);
+uint64          uvmallocsuper(pagetable_t, uint64, uint64, int);
+uint64          uvmdeallocsuper(pagetable_t, uint64, uint64);
+int             uvmcopysuper(pagetable_t, pagetable_t, uint64);
+void            uvmunmapsuper(pagetable_t, uint64, uint64, int);
+pte_t *         walksuper(pagetable_t, uint64, int);
+uint64          walkaddrsuper(pagetable_t, uint64);
+uint64          demotepage(pagetable_t, uint64);
 #endif
 #ifdef LAB_PGTBL
 pte_t*          pgpte(pagetable_t, uint64);
+
 #endif
 
 // plic.c

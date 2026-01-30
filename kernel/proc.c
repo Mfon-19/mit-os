@@ -140,6 +140,14 @@ found:
     return 0;
   }
 
+  // Allocate page for usysproc
+  if ((p->usyscall = (struct usyscall *)kalloc()) == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+  p->usyscall->pid = p->pid;
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -157,7 +165,10 @@ freeproc(struct proc *p)
 {
   if(p->trapframe)
     kfree((void*)p->trapframe);
+  if(p->usyscall)
+    kfree((void*)p->usyscall);
   p->trapframe = 0;
+  p->usyscall = 0;
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
@@ -202,6 +213,15 @@ proc_pagetable(struct proc *p)
     return 0;
   }
 
+  // map the USYSCALL page
+  // for pagetable lab
+  if (mappages(pagetable, USYSCALL, PGSIZE, (uint64)p->usyscall, PTE_R | PTE_U) < 0) {
+    uvmunmap(pagetable, TRAPFRAME, 1, 0);
+    uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+    uvmfree(pagetable, 0);
+    return 0;
+  }
+
   return pagetable;
 }
 
@@ -212,7 +232,41 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+  uvmunmap(pagetable, USYSCALL, 1, 0);
   uvmfree(pagetable, sz);
+}
+
+// Deallocate user memory from oldsz down to newsz, handling superpages.
+static uint64
+uvmdealloc_mixed(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
+{
+  if(newsz >= oldsz)
+    return oldsz;
+
+  // If the new size cuts into a superpage, demote it first.
+  if((newsz % SUPERPGSIZE) != 0)
+    demotepage(pagetable, SUPERPGROUNDDOWN(newsz));
+
+  uint64 super_start = SUPERPGROUNDUP(newsz);
+  uint64 super_end = SUPERPGROUNDDOWN(oldsz);
+
+  // No full superpages in range; regular dealloc is enough.
+  if(super_start >= super_end)
+    return uvmdealloc(pagetable, oldsz, newsz);
+
+  // Free trailing partial pages above the last full superpage.
+  if(oldsz > super_end)
+    uvmdealloc(pagetable, oldsz, super_end);
+
+  // Free full superpages.
+  uvmunmapsuper(pagetable, super_start,
+                (super_end - super_start) / SUPERPGSIZE, 1);
+
+  // Free leading partial pages below the first full superpage.
+  if(super_start > newsz)
+    uvmdealloc(pagetable, super_start, newsz);
+
+  return newsz;
 }
 
 // Set up first user process.
@@ -238,17 +292,59 @@ growproc(int n)
 {
   uint64 sz;
   struct proc *p = myproc();
+  uint64 oldsz;
 
   sz = p->sz;
+  oldsz = sz;
   if(n > 0){
-    if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+    uint64 newsz = sz + n;
+    if(newsz > TRAPFRAME)
       return -1;
+
+    uint64 super_start = SUPERPGROUNDUP(sz);
+    uint64 super_end = SUPERPGROUNDDOWN(newsz);
+
+    // No full superpage in the new range.
+    if(super_start >= newsz){
+      uint64 allocsz = uvmalloc(p->pagetable, sz, newsz, PTE_W);
+      if(allocsz == 0)
+        goto fail;
+      sz = allocsz;
+    } else {
+      // Leading partial pages.
+      if(sz < super_start){
+        uint64 allocsz = uvmalloc(p->pagetable, sz, super_start, PTE_W);
+        if(allocsz == 0)
+          goto fail;
+        sz = allocsz;
+      }
+
+      // Full superpages.
+      if(super_end > super_start){
+        uint64 allocsz = uvmallocsuper(p->pagetable, super_start, super_end, PTE_W);
+        if(allocsz == 0)
+          goto fail;
+        sz = allocsz;
+      }
+
+      // Trailing partial pages.
+      if(super_end < newsz){
+        uint64 allocsz = uvmalloc(p->pagetable, super_end, newsz, PTE_W);
+        if(allocsz == 0)
+          goto fail;
+        sz = allocsz;
+      }
     }
   } else if(n < 0){
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    uint64 newsz = sz + n;
+    sz = uvmdealloc_mixed(p->pagetable, sz, newsz);
   }
   p->sz = sz;
   return 0;
+
+fail:
+  uvmdealloc_mixed(p->pagetable, sz, oldsz);
+  return -1;
 }
 
 // Create a new process, copying the parent.
@@ -278,6 +374,22 @@ kfork(void)
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
+  
+  // new usyscall for child
+  if((np->usyscall = (struct usyscall*)kalloc()) == 0) {
+    freeproc(np);
+    release(&np->lock);
+  }
+  np->usyscall->pid = np->pid;
+
+  // unmap from parent
+  uvmunmap(np->pagetable, USYSCALL, 1, 0);
+
+  // map USYSCALL for child
+  if (mappages(np->pagetable, USYSCALL, PGSIZE, (uint64)np->usyscall, PTE_R | PTE_U) < 0) {
+    uvmfree(np->pagetable, 0);
+    return 0;
+  }
 
   // increment reference counts on open file descriptors.
   for(i = 0; i < NOFILE; i++)
@@ -685,3 +797,4 @@ procdump(void)
     printf("\n");
   }
 }
+
