@@ -140,6 +140,7 @@ panic(char *s)
   printf("panic: ");
   printf("%s\n", s);
   panicked = 1; // freeze uart output from other CPUs
+  backtrace(); // print backtrace after panic message
   for(;;)
     ;
 }
@@ -149,3 +150,28 @@ printfinit(void)
 {
   initlock(&pr.lock, "pr");
 }
+
+void
+backtrace(void) {
+    /*
+     * cool. so i can start with this frame pointer, print it, move up
+     * to the previous stack frame by *(fp - 16), print it, then keep 
+     * looping. when do i stop? 
+     * */
+    uint64 *fp = (uint64 *)r_fp();
+    uint64 stack_top = PGROUNDUP((uint64)fp);
+    uint64 stack_bottom = stack_top - PGSIZE;
+
+    // idk about this conditional
+    while ((uint64)fp >= stack_bottom && (uint64)fp < stack_top) {
+        uint64 ra = *(fp - 1);
+        printf("%p\n", (void *)ra);
+        fp = (uint64 *)*(fp - 2);
+    }
+}
+
+
+
+
+
+

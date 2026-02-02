@@ -80,6 +80,8 @@ sys_pause(void)
     }
     sleep(&ticks, &tickslock);
   }
+  
+  backtrace(); // for traps lab. idk if here is ok to keep it at
   release(&tickslock);
   return 0;
 }
@@ -104,4 +106,40 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+// traps lab
+uint64
+sys_sigreturn(void) {
+    // need to restore registers, particularly the return address of the
+    // process that called sigalarm. all this function does is restore
+    // the registers. usertrap() will save them
+    // so i save them in an alarm_trapframe in proc.h, now i just
+    // copy it back in to trapframe
+    struct proc *p = myproc();
+    memmove(p->trapframe, p->alarm_trapframe, sizeof(struct trapframe));
+    // handler is no longer in flight
+    
+    p->alarm_in_transit = 0;
+    return p->trapframe->a0;
+}
+
+uint64
+sys_sigalarm(void) {
+    int t; // ticks
+    uint64 h; // the handler function, just a pointer to it
+
+    argint(0, &t);
+    argaddr(1, &h);
+
+    struct proc *p = myproc();
+    p->ticks = t;
+    p->handler = (void *)h;
+    
+    if (t == 0 && h == 0)
+        p->alarm_enabled = 0;
+    else
+        p->alarm_enabled = 1;
+
+    return 0;
 }

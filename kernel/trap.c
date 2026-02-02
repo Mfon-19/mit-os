@@ -81,8 +81,31 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
-    yield();
+  // also track the ticks from last tick for this process, if it has an outstanding
+  // timer. p->
+  if(which_dev == 2) {
+      // if this process has any outstanding timers
+      if (p->alarm_enabled) {
+        // i think it does make sense to still count ticks, even if
+        // a handler is still in transit. but how do i check if the 
+        // handler has returned? i'll solve the other problems first 
+        p->ticksSinceLast += 1;
+        
+        if ((p->ticksSinceLast >= p->ticks) && !p->alarm_in_transit)  {
+            // we want that when we switch pack to userspace, this handler
+            // is the first thing that runs. so we set the program counter
+            // to point here. p->trapframe->epc
+            // copy the trapframe into p->alarm_trapframe
+            memmove(p->alarm_trapframe, p->trapframe, sizeof(struct trapframe));
+            p->trapframe->epc = (uint64)p->handler;
+            p->ticksSinceLast = 0;
+            p->alarm_in_transit = 1;
+        }
+      }
+
+
+      yield();
+  }
 
   prepare_return();
 
