@@ -147,7 +147,7 @@ uartintr(void)
   acquire(&tx_lock);
   if(ReadReg(LSR) & LSR_TX_IDLE){
     // UART finished transmitting; wake up sending thread.
-    tx_busy = 0;
+    //tx_busy = 0;
     wakeup(&tx_chan);
   }
   release(&tx_lock);

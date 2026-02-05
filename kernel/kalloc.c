@@ -21,12 +21,15 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
+  // uniquely identifies every page. index is just pa / 4096
+  uint8 pages[NPAGES];
 } kmem;
 
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  memset(kmem.pages, 0, sizeof(kmem.pages));
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -35,8 +38,10 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
+  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE) {
+    incrpincount((uint64)p);
     kfree(p);
+  }
 }
 
 // Free the page of physical memory pointed at by pa,
@@ -51,12 +56,19 @@ kfree(void *pa)
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
+  // decrement the pincount for this page. only free if pincount == 0
+  acquire(&kmem.lock);
+  int index = ((uint64)(pa - (uint64)end)) / PGSIZE;
+  kmem.pages[index]--;
+  if (kmem.pages[index] > 0) {
+    release(&kmem.lock);
+    return;
+  }
+
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
 
   r = (struct run*)pa;
-
-  acquire(&kmem.lock);
   r->next = kmem.freelist;
   kmem.freelist = r;
   release(&kmem.lock);
@@ -76,7 +88,29 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if(r) {
     memset((char*)r, 5, PGSIZE); // fill with junk
+    // need to set the pincount of this page to 1
+    incrpincount((uint64)r);
+  }
   return (void*)r;
+}
+
+void
+incrpincount(uint64 pa) {
+    acquire(&kmem.lock);
+    int index = (pa - (uint64)end) / PGSIZE;
+    kmem.pages[index]++;
+    release(&kmem.lock);
+}
+
+uint8
+decr_and_get_pincount(uint64 pa) { 
+    uint8 pcount;
+    acquire(&kmem.lock);
+    int index = (pa - (uint64)end) / PGSIZE;
+    kmem.pages[index]--;
+    pcount = kmem.pages[index];
+    release(&kmem.lock);
+    return pcount;
 }

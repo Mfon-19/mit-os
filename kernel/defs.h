@@ -59,6 +59,8 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+void            incrpincount(uint64);
+uint8           decr_and_get_pincount(uint64);
 
 // log.c
 void            initlog(int, struct superblock*);
