@@ -19,6 +19,31 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+#define PORT_COUNT 65536
+#define QMAX 16
+#define MAX_BOUND_PORTS 256
+struct packet {
+  uint64 bufaddr;
+  uint32 len;
+  uint32 ip_addr;
+  uint16 sport;
+};
+
+struct port {
+  struct proc *boundproc; // what process is bound to this port?
+  struct packet queue[QMAX]; // waiting payloads to be received
+  uint8 head;
+  uint8 tail;
+  uint8 count;
+  uint8 index; // temporary compatibility while recv/ip_rx are being fixed
+};
+
+
+// Sparse global map from UDP port number to bound-port state.
+static struct port *ports[PORT_COUNT];
+static struct port port_pool[MAX_BOUND_PORTS];
+static uint8 port_pool_used[MAX_BOUND_PORTS];
+
 void
 netinit(void)
 {
@@ -34,11 +59,40 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
+  int portnum;
+  argint(0, &portnum);
+  if(portnum < 0 || portnum >= PORT_COUNT)
+    return -1;
 
-  return -1;
+  acquire(&netlock);
+  struct port *p = ports[portnum];
+  if(p != 0){
+    if(p->boundproc == myproc()){
+      release(&netlock);
+      return 0;
+    }
+    release(&netlock);
+    return -1;
+  }
+
+  p = 0;
+  for(int i = 0; i < MAX_BOUND_PORTS; i++){
+    if(port_pool_used[i] == 0){
+      port_pool_used[i] = 1;
+      p = &port_pool[i];
+      break;
+    }
+  }
+  if(p == 0){
+    release(&netlock);
+    return -1;
+  }
+  memset(p, 0, sizeof(*p));
+  p->boundproc = myproc();
+  ports[portnum] = p;
+
+  release(&netlock);
+  return 0;
 }
 
 //
@@ -74,10 +128,87 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  int dport;
+  uint64 srcaddr;
+  uint64 sportaddr;
+  uint64 bufaddr;
+  int maxlen;
+
+  argint(0, &dport);
+  argaddr(1, &srcaddr);
+  argaddr(2, &sportaddr);
+  argaddr(3, &bufaddr);
+  argint(4, &maxlen);
+  if(dport < 0 || dport >= PORT_COUNT || maxlen < 0)
+    return -1;
+
+  acquire(&netlock);
+  struct port *p = ports[dport];
+  if(p == 0 || p->boundproc == 0){
+    release(&netlock);
+    return -1;
+  }
+
+  while(p->count == 0){
+    if(killed(myproc())){
+      release(&netlock);
+      return -1;
+    }
+    sleep(p, &netlock);
+  }
+
+  int qidx = p->head;
+  struct packet pkt = p->queue[qidx];
+  memset(&p->queue[qidx], 0, sizeof(struct packet));
+  p->head = (p->head + 1) % QMAX;
+  p->count--;
+  release(&netlock);
+
+  char *frame = (char *)pkt.bufaddr;
+  int framelen = pkt.len;
+  if(frame == 0 || framelen < sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp)){
+    if(frame)
+      kfree(frame);
+    return -1;
+  }
+
+  struct eth *eth = (struct eth *)frame;
+  struct ip *ip = (struct ip *)(eth + 1);
+  int iphlen = (ip->ip_vhl & 0x0f) * 4;
+  if(iphlen < sizeof(struct ip) ||
+     framelen < sizeof(struct eth) + iphlen + sizeof(struct udp)){
+    kfree(frame);
+    return -1;
+  }
+
+  struct udp *udp = (struct udp *)((char *)ip + iphlen);
+  int payload_len = ntohs(udp->ulen) - sizeof(struct udp);
+  int max_payload = framelen - (sizeof(struct eth) + iphlen + sizeof(struct udp));
+  if(payload_len < 0){
+    kfree(frame);
+    return -1;
+  }
+  if(payload_len > max_payload)
+    payload_len = max_payload;
+
+  int copylen = payload_len;
+  if(copylen > maxlen)
+    copylen = maxlen;
+
+  char *payload = (char *)(udp + 1);
+  uint32 src = pkt.ip_addr;
+  uint16 sport = pkt.sport;
+  struct proc *pr = myproc();
+
+  if(copyout(pr->pagetable, srcaddr, (char *)&src, sizeof(src)) < 0 ||
+     copyout(pr->pagetable, sportaddr, (char *)&sport, sizeof(sport)) < 0 ||
+     copyout(pr->pagetable, bufaddr, payload, copylen) < 0){
+    kfree(frame);
+    return -1;
+  }
+
+  kfree(frame);
+  return copylen;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -138,7 +269,7 @@ sys_send(void)
   if(total > PGSIZE)
     return -1;
 
-  char *buf = kalloc();
+  char *buf = kalloc(); // page for the ethernet header
   if(buf == 0){
     printf("sys_send: kalloc failed\n");
     return -1;
@@ -146,10 +277,13 @@ sys_send(void)
   memset(buf, 0, PGSIZE);
 
   struct eth *eth = (struct eth *) buf;
+  // record our host mac and local mac addresses
+  // in the ethernet header
   memmove(eth->dhost, host_mac, ETHADDR_LEN);
   memmove(eth->shost, local_mac, ETHADDR_LEN);
   eth->type = htons(ETHTYPE_IP);
 
+  // put the ip header right after the ethernet header
   struct ip *ip = (struct ip *)(eth + 1);
   ip->ip_vhl = 0x45; // version 4, header length 4*5
   ip->ip_tos = 0;
@@ -162,19 +296,29 @@ sys_send(void)
   ip->ip_dst = htonl(dst);
   ip->ip_sum = in_cksum((unsigned char *)ip, sizeof(*ip));
 
+  // udp header right after the ip header
   struct udp *udp = (struct udp *)(ip + 1);
   udp->sport = htons(sport);
   udp->dport = htons(dport);
   udp->ulen = htons(len + sizeof(struct udp));
 
+  // payload right after the udp header
   char *payload = (char *)(udp + 1);
+  // user is calling send(), payload user wants to send is in user
+  // space, so copy in from user space
   if(copyin(p->pagetable, payload, bufaddr, len) < 0){
     kfree(buf);
     printf("send: copyin failed\n");
     return -1;
   }
 
-  e1000_transmit(buf, total);
+  // give to the e1000 driver to place on the transmit ring buffer
+  // so that the e1000 device can read and transmit it for us
+  // will hold a reference to buf and free it if tramsmission failed
+  if(e1000_transmit(buf, total) < 0){
+    kfree(buf);
+    return -1;
+  }
 
   return 0;
 }
@@ -188,10 +332,46 @@ ip_rx(char *buf, int len)
     printf("ip_rx: received an IP packet\n");
   seen_ip = 1;
 
-  //
-  // Your code here.
-  //
-  
+  if(len < sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp)){
+    kfree(buf);
+    return;
+  }
+
+  struct eth *eth = (struct eth *)buf;
+  struct ip *ip = (struct ip *)(eth + 1);
+  int iphlen = (ip->ip_vhl & 0x0f) * 4;
+  if(iphlen < sizeof(struct ip) ||
+     len < sizeof(struct eth) + iphlen + sizeof(struct udp) ||
+     ip->ip_p != IPPROTO_UDP){
+    kfree(buf);
+    return;
+  }
+
+  struct udp *udp = (struct udp *)((char *)ip + iphlen);
+  uint16 dport = ntohs(udp->dport);
+  uint16 sport = ntohs(udp->sport);
+  uint32 ip_addr = ntohl(ip->ip_src);
+
+  acquire(&netlock);
+  struct port *p = ports[dport];
+  if(p == 0 || p->boundproc == 0 || p->count >= QMAX){
+    release(&netlock);
+    kfree(buf);
+    return;
+  }
+
+  struct packet *pkt = &p->queue[p->tail];
+  pkt->bufaddr = (uint64)buf;
+  pkt->len = len;
+  pkt->sport = sport;
+  pkt->ip_addr = ip_addr;
+  p->tail = (p->tail + 1) % QMAX;
+  p->count++;
+  release(&netlock);
+
+  // I just received a packet. I should probably wake the process sleeping
+  // on this port
+  wakeup(p);
 }
 
 //
@@ -237,7 +417,8 @@ arp_rx(char *inbuf)
   memmove(arp->tha, ineth->shost, ETHADDR_LEN);
   arp->tip = inarp->sip;
 
-  e1000_transmit(buf, sizeof(*eth) + sizeof(*arp));
+  if(e1000_transmit(buf, sizeof(*eth) + sizeof(*arp)) < 0)
+    kfree(buf);
 
   kfree(inbuf);
 }

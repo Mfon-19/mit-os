@@ -105,7 +105,36 @@ e1000_transmit(char *buf, int len)
   // so that the caller knows to free buf.
   //
 
+  acquire(&e1000_lock);
+  uint32 cur_tail = regs[E1000_TDT];
   
+  // Ring is overflowing. E1000 isn't caught up with reads
+  if ((tx_ring[cur_tail].status & E1000_TXD_STAT_DD) == 0) {
+    printf("e1000_transmit: ring overflow");
+    release(&e1000_lock);
+    return -1;
+  }
+
+  // cur_tail points at the descriptor slot we're about to re-use.
+  // If DD is set above, the NIC is done with this slot's previous buffer.
+  if (tx_ring[cur_tail].addr != 0) {
+    kfree((void *)tx_ring[cur_tail].addr);
+    tx_ring[cur_tail].addr = 0;
+  }
+
+  // Fill in the descriptor for tx_ring[cur_tail]
+  tx_ring[cur_tail].addr = (uint64)buf;
+  tx_ring[cur_tail].length = len;
+  
+  // The manual mentions a lot about setting the RS field in the CMD byte so i guess i'll set it
+  tx_ring[cur_tail].cmd = E1000_TXD_CMD_RS | E1000_TXD_CMD_EOP;
+  tx_ring[cur_tail].status = 0;
+
+  // Not setting the CSO and CSS fields because the manual mentions they are for TCP only
+
+  regs[E1000_TDT] = (cur_tail + 1) % TX_RING_SIZE; // Update tail
+  release(&e1000_lock);
+
   return 0;
 }
 
@@ -119,6 +148,33 @@ e1000_recv(void)
   // Create and deliver a buf for each packet (using net_rx()).
   //
 
+  for(;;){
+    acquire(&e1000_lock);
+    uint32 r_tail = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+    // No more completed receives to process.
+    if((rx_ring[r_tail].status & E1000_RXD_STAT_DD) == 0){
+      release(&e1000_lock);
+      break;
+    }
+
+    char *buf = (char *)rx_ring[r_tail].addr;
+    int len = rx_ring[r_tail].length;
+
+    // Recycle the descriptor before handing packet upward.
+    char *newbuf = kalloc();
+    if(newbuf == 0){
+      release(&e1000_lock);
+      panic("e1000_recv");
+    }
+    rx_ring[r_tail].addr = (uint64)newbuf;
+    rx_ring[r_tail].status = 0;
+    rx_ring[r_tail].length = 0;
+    regs[E1000_RDT] = r_tail;
+    release(&e1000_lock);
+
+    net_rx(buf, len);
+  }
 }
 
 void
