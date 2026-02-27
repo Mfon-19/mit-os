@@ -11,8 +11,8 @@
 #ifdef LAB_LOCK
 #define NLOCK 500
 
-static struct spinlock *locks[NLOCK];
-struct spinlock lock_locks;
+static struct spinlock *locks[NLOCK]; // an array of 500 spinlocks
+struct spinlock lock_locks; // the lock for the array of spinlocks
 
 void
 freelock(struct spinlock *lk)
@@ -20,6 +20,7 @@ freelock(struct spinlock *lk)
   acquire(&lock_locks);
   int i;
   for (i = 0; i < NLOCK; i++) {
+    // If this lock is the spinlock, free it
     if(locks[i] == lk) {
       locks[i] = 0;
       break;
@@ -52,7 +53,7 @@ initlock(struct spinlock *lk, char *name)
 #ifdef LAB_LOCK
   lk->nts = 0;
   lk->n = 0;
-  findslot(lk);
+  findslot(lk); // give this spinlock to one of our array of spinlocks
 #endif  
 }
 
@@ -66,6 +67,7 @@ acquire(struct spinlock *lk)
     panic("acquire");
 
 #ifdef LAB_LOCK
+    // atomically increment lk->n by 1
     __sync_fetch_and_add(&(lk->n), 1);
 #endif      
 
@@ -75,6 +77,7 @@ acquire(struct spinlock *lk)
   //   amoswap.w.aq a5, a5, (s1)
   while(__sync_lock_test_and_set(&lk->locked, 1) != 0) {
 #ifdef LAB_LOCK
+    // atomically increment nts by 1
     __sync_fetch_and_add(&(lk->nts), 1);
 #else
    ;
@@ -117,35 +120,55 @@ release(struct spinlock *lk)
   //   amoswap.w zero, zero, (s1)
   __sync_lock_release(&lk->locked);
 
-  pop_off();
+  pop_off(); // undo the push_off in acquire
 }
 
 #ifdef LAB_LOCK
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  for (;;) {
+    acquire(&rwlk->l);
+    if (rwlk->writer == 0 && rwlk->waiting_writers == 0) {
+      rwlk->readers++;
+      release(&rwlk->l);
+      return;
+    }
+    release(&rwlk->l);
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
+  acquire(&rwlk->l);
+  if (rwlk->readers < 1)
+    panic("read_release");
+  rwlk->readers--;
   release(&rwlk->l);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
   acquire(&rwlk->l);
+  rwlk->waiting_writers++;
+  while (rwlk->writer || rwlk->readers > 0) {
+    release(&rwlk->l);
+    acquire(&rwlk->l);
+  }
+  rwlk->waiting_writers--;
+  rwlk->writer = 1;
+  release(&rwlk->l);
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
+  acquire(&rwlk->l);
+  if (rwlk->writer == 0)
+    panic("write_release");
+  rwlk->writer = 0;
   release(&rwlk->l);
 }
 
@@ -180,7 +203,7 @@ write_release(struct rwspinlock *rwlk)
 void
 initrwlock(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
+  memset(rwlk, 0, sizeof(*rwlk));
   initlock(&rwlk->l, "rwlk");
 }
 

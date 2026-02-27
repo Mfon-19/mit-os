@@ -8,25 +8,32 @@
 #include "spinlock.h"
 #include "riscv.h"
 #include "defs.h"
+#include "proc.h"
 
 void freerange(void *pa_start, void *pa_end);
 
 extern char end[]; // first address after kernel.
                    // defined by kernel.ld.
 
-struct run {
-  struct run *next;
-};
+// struct run {
+//   struct run *next;
+// };
 
-struct {
-  struct spinlock lock;
-  struct run *freelist;
-} kmem;
+// struct {
+//   struct spinlock lock;
+//   struct run *freelist;
+// } kmem;
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  //initlock(&kmem.lock, "kmem");
+
+  // Keep a free list per CPU to reduce contention on kalloc/kfree.
+  for (int i = 0; i < NCPU; i++) {
+    initlock(&cpus[i].kmem.lock, "kmem");
+    cpus[i].kmem.freelist = 0;
+  }
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -56,10 +63,15 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  push_off(); // so i can access cpuid safely
+  int id = cpuid();
+  pop_off(); // re-enable interrupts
+  struct kmem *km = &cpus[id].kmem;
+
+  acquire(&km->lock);
+  r->next = km->freelist;
+  km->freelist = r;
+  release(&km->lock);
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -70,13 +82,39 @@ kalloc(void)
 {
   struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  push_off(); // so i can access cpuid safely
+  int id = cpuid();
+  pop_off(); // re-enable interrupts
+  struct kmem *km = &cpus[id].kmem;
 
-  if(r)
+  acquire(&km->lock);
+  r = km->freelist;
+
+  if (r) 
+    // happy path, this cpu has a freelist to take from
+    km->freelist = r->next;
+  release(&km->lock); // release my lock first before i look in another cpu's to prevent deadlock
+
+  if (!r) {
+    // this freelist is empty. take a few from neighbor
+    for (int i = 0; i < NCPU; i++) {
+      if (i == id) continue; // would be dumb to check myself
+      struct kmem *ckm = &cpus[i].kmem;
+      // acquire this cpu's lock
+      acquire(&ckm->lock);
+      r = ckm->freelist;
+
+      // if this cpu has a few pages, take!
+      if (r) {
+        ckm->freelist = r->next;
+        release(&ckm->lock);
+        break;
+      }
+      release(&ckm->lock);
+    }
+  }
+    
+  if (r)
     memset((char*)r, 5, PGSIZE); // fill with junk
   return (void*)r;
 }
